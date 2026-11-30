@@ -157,11 +157,11 @@ Edit `config.py`:
 
 | Key | Default | Notes |
 | --- | --- | --- |
-| `batch_size` | `8` | T4 profile; use `2`–`4` on smaller GPUs |
+| `batch_size` | `6` | Largest that fits a 15 GB T4 at `seq_len=512`; 8 OOMs |
 | `epochs` | `20` | **~20.7 min/epoch measured** (50k pairs, AMP, T4) → ~6.9 h for 20 |
 | `lr` | `1e-3` | Only the starting value; the Noam schedule sets the real LR per step |
 | `warmup_steps` | `4000` | Steps to warm the LR up before decay |
-| `seq_len` | `350` | Both source and target; longer sentences raise `ValueError` |
+| `seq_len` | `512` | Both source and target; `350` raised `ValueError` on long IITB pairs |
 | `d_model` | `512` | Paper size; `128` trains much faster on a subset |
 | `lang_src` / `lang_tgt` | `en` / `hi` | |
 | `model_folder` | `weights` | |
@@ -196,20 +196,106 @@ Edit `config.py`:
 - Validation runs every epoch on a batch-size-1 loader, greedily decoding 2 samples and printing source / target / prediction.
 - After every epoch the model, optimizer state, epoch, and global step are saved to `weights/t_modelXX.pt`. Resuming restores all four.
 
+### Mixed precision (AMP)
+
+Every tensor is fp32 (4 bytes) by default. On a T4, fp16 (2 bytes) matmuls hit the tensor cores and run ~2× faster, but fp16 has a narrow range: gradients below ~6e-5 underflow to zero, and values above 65,504 become `inf`. AMP gets the speed without the breakage by splitting ops by precision:
+
+| Runs in fp16 (fast) | Runs in fp32 (safe) |
+|---|---|
+| matmuls (QKV, Wo, FFN, projection) | softmax |
+| attention scores / values | LayerNorm (mean, std, γ, β) |
+| embedding gather | cross-entropy loss |
+
+`GradScaler` handles the underflow problem:
+
+```python
+with torch.autocast(device_type="cuda", dtype=torch.float16):
+    proj_output = model(enc, src_mask, dec, tgt_mask)   # forward in fp16
+    loss = loss_fn(proj_output.view(-1, vocab), label.view(-1))
+
+scaler.scale(loss).backward()      # loss × 65536, so tiny grads stay representable
+scaler.step(optimizer)             # unscale grads back, clip, then update weights
+scaler.update()                    # shrink the 65536 if an inf/nan appeared, grow it otherwise
+```
+
+The scale factor is dynamic: it starts at 65536, doubles while training is stable, and halves whenever a step produces `inf`/`nan`. Because `scaler.step()` performs the optimizer update, the scheduler must be advanced with `scheduler.set_lr()` — calling `scheduler.step()`/`optimizer.step()` a second time would advance the LR schedule twice per batch.
+
+Measured effect on this setup: **~4.5 it/s with AMP vs ~2.5 it/s fp32**, plus roughly half the activation and logit memory. `use_amp: False` is only for debugging NaNs or comparing numerics.
+
+### Noam schedule
+
+The LR is not a constant — it follows the paper's Noam formula, implemented as a `LambdaLR`:
+
+```
+lr(step) = d_model^(-0.5) · min( step^(-0.5) , step · warmup_steps^(-1.5) )
+```
+
+Each term has a job:
+
+| Term | Role |
+|---|---|
+| `d_model^-0.5` | global scale, so wider models automatically get a smaller LR (512 → 0.0442) |
+| `step · warmup^-1.5` | **linear rise** while `step < warmup` |
+| `step^-0.5` | **inverse-sqrt decay** after the peak |
+
+`min()` switches between the two regimes. The peak is where they cross, `step = warmup`, which simplifies to:
+
+```
+peak_lr = d_model^-0.5 · warmup^-0.5
+        = 0.0442 · 4000^-0.5 = 6.99e-4
+```
+
+Concrete values for this config (`d_model=512`, `warmup_steps=4000`):
+
+| step | regime | lr |
+|---|---|---|
+| 1 | warmup | 1.75e-7 |
+| 100 | warmup | 1.75e-5 |
+| 1,000 | warmup | 1.75e-4 |
+| 2,000 | warmup | 3.50e-4 |
+| **4,000** | **peak** | **6.99e-4** |
+| 7,500 (epoch 1 end) | decay | 5.10e-4 |
+| 10,000 | decay | 4.42e-4 |
+| 20,000 | decay | 3.13e-4 |
+| 40,000 | decay | 2.21e-4 |
+| 56,250 (~7.5 epochs) | decay | 1.86e-4 |
+
+Note: `config["lr"]` is **not used** by this schedule — the peak is determined by `d_model` and `warmup_steps` only. It is left in the config for readability and for anyone swapping in a plain `Adam(lr=...)`.
+
+### Warmup steps
+
+`warmup_steps` is the number of optimizer steps spent ramping the LR from ~0 to the peak. It exists because at step 0 the weights are random, the gradients are large and noisy, and taking full-size steps there throws the model into a bad region (or straight to `nan`). A ramp lets it settle first.
+
+At 45,000 train pairs / batch 6 = **7,500 steps per epoch**, so warmup 4000 ends about **53% into epoch 1**; everything after that decays.
+
+What changing it does — peak LR scales as `warmup^-0.5`:
+
+| `warmup_steps` | peak LR | when it peaks | risk |
+|---|---|---|---|
+| 500 | 1.98e-3 | step 500 (7% of epoch 1) | too aggressive, loss spike / `nan` |
+| 2,000 | 9.88e-4 | step 2,000 (27% of epoch 1) | maybe fine on a large dataset |
+| **4,000 (paper)** | **6.99e-4** | step 4,000 (53% of epoch 1) | safe default |
+| 8,000 | 4.94e-4 | step 8,000 (epoch 2) | slower start, harmless |
+
+Rules of thumb:
+- Bigger **batch** → more warmup steps (fewer, noisier updates per epoch).
+- Smaller **model** → can tolerate a shorter warmup.
+- On a 50k subset, 4,000 is already generous; if you move to the full 1.66M pairs, keep it at 4,000–10,000 rather than scaling it with the dataset size.
+
 ## Resource requirements
 
-Estimated for the current config (`d_model=512`, `N=6`, `batch_size=8`, `seq_len=350`, AMP on, fp32 master weights):
+Estimated for the current config (`d_model=512`, `N=6`, `batch_size=6`, `seq_len=512`, AMP on, fp32 master weights):
 
 | Item | 16k vocab | 30k vocab |
 |---|---|---|
 | Weights (fp32) | 0.19 GB | 0.27 GB |
 | Gradients + Adam `m`/`v` | 0.37 GB | 0.53 GB |
-| Activations (~200 MB/sample × 8) | ~1.6 GB | ~1.6 GB |
-| Logits + cross-entropy | 0.17 GB | 0.31 GB |
+| Activations (seq 512, batch 6) | ~7 GB | ~7 GB |
+| Logits + cross-entropy | 0.19 GB | 0.35 GB |
 | cuBLAS/cuDNN workspace + CUDA context | ~0.6 GB | ~0.6 GB |
-| **Total incl. fragmentation** | **~3.5–4.5 GB** | **~4–5.5 GB** |
+| **Total incl. fragmentation** | **~8.5–10 GB** | **~9–11 GB** |
 
-Fits a 15 GB Colab T4 with ~3× headroom; `batch_size: 16` lands around 7–8 GB. Formula, so you can rescale:
+Fits a 15 GB Colab T4, but not by much — that is the point of `batch_size: 6`. Measured ceiling at `seq_len=512`: batch 8 allocates 14.4 GB and dies inside the cross-attention softmax (`torch.OutOfMemoryError`), so 6 is the largest safe batch. Add `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` to recover the reserved-but-unallocated fragmentation. Formula, so you can rescale:
 
 ```
 weights = grads = params × 4 B        Adam = 2 × params × 4 B
@@ -219,18 +305,19 @@ logits ≈ batch × seq × vocab_size × 4 B
 ```
 
 Steps per epoch = `train_samples × 0.9 / batch_size`:
-- 50k subset → 45,000 / 8 = **5,625 steps**
+- 50k subset, batch 6 → 45,000 / 6 = **7,500 steps**
+- 50k subset, batch 8 → 45,000 / 8 = 5,625 steps (the measured seq-350 run)
 - full 1.66M → 1,493,174 / 8 = **186,647 steps** (~33× the 50k run)
 
 Training time per epoch (50k subset, 45k samples):
 
 | Config | h/epoch | 20 epochs |
 |---|---|---|
-| AMP, seq 350, 30k vocab — **measured** | **0.34** (20.7 min, 4.54 it/s) | **~6.9 h** |
-| fp32, seq 350, 30k vocab (estimated) | 0.7–1.2 | 14–24 h |
-| AMP, seq 150, 16k vocab (estimated) | 0.2–0.3 | 4–6 h |
+| AMP, seq 350, batch 8, 30k vocab — **measured** | **0.34** (20.7 min, 4.54 it/s) | **~6.9 h** |
+| AMP, seq 512, batch 6, 30k vocab (estimated) | 0.55–0.75 | 11–15 h |
+| fp32, seq 512, batch 6 (estimated) | 1.1–1.5 | 22–30 h |
 
-Measured on 1×T4, Colab: 5,625 steps/epoch at 4.54 it/s. Add ~2–5 min for the dataset download/cache and the max-length scan.
+Measured on 1×T4, Colab: 5,625 steps/epoch at 4.54 it/s. Add ~2–5 min for the dataset download/cache and the max-length scan. Sequence length is the expensive axis: 350 → 512 grows attention cost by `(512/350)² ≈ 2.1×`.
 
 VRAM does not depend on `train_samples` — the dataset lives in RAM, not VRAM (50k pairs ≈ a few hundred MB).
 
