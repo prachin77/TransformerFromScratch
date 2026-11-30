@@ -68,6 +68,39 @@ Notes:
 - At a 16k vocab the same layers give **49.8 M** (embeddings 16.38 M + projection 8.21 M).
 - FP32 weights = `params × 4 B` → 0.27 GB at 30k, 0.19 GB at 16k; training state (weights + grads + Adam `m`/`v`) = ×3 → 0.80 GB / 0.56 GB.
 
+### Layer count
+
+There are 12 *deep* layers (6 encoder + 6 decoder blocks), but 131 parameterised sublayers once every linear and norm is counted:
+
+```
+Embeddings                2   (src + tgt, 30000×512)
+Positional encoding       0   (fixed sinusoidal buffer, no params)
+
+Encoder block × 6
+  self-attention          4   Linear (Wq, Wk, Wv, Wo)          -> 24
+  feed-forward            2   Linear (W1 512→512, W2 512→512) -> 12
+  layer norm              2                                   -> 12
+
+Decoder block × 6
+  self-attention          4                                   -> 24
+  cross-attention         4                                   -> 24
+  feed-forward            2                                   -> 12
+  layer norm              3                                   -> 18
+
+Final layer norms         2   (one after encoder, one after decoder)
+Output projection         1   Linear 512→30000
+```
+
+| Type | Count |
+|---|---|
+| `nn.Linear` | **97** (72 attention + 24 FFN + 1 projection) |
+| `LayerNorm` (custom) | **32** (12 enc + 18 dec + 2 final) |
+| `nn.Embedding` | **2** |
+| `nn.Dropout` | 32 (no parameters) |
+| **Total with weights** | **131** |
+
+The counts add up to the same total: `72×262,656 + 24×262,656 + 15,390,000 + 30,720,000 + 32×1,024 = 71,357,744`.
+
 ## Project structure
 
 ```
